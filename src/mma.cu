@@ -129,7 +129,8 @@ void report(Result* device, int sms, double seconds) {
         ns.push_back(double(r.ns));
     }
     const double flops = 2.0 * 128 * N * Atoms * 32 * double(repeats) * sms;
-    std::printf("128x%3dx%3d %6.0f %8.2f\n", N, Atoms * 32, median(mhz), flops / median(ns) / 1e6);
+    std::printf("128x%3dx%3d %6.0f %8.2f %8.1f\n", N, Atoms * 32, median(mhz), flops / median(ns) / 1e6,
+                median(ns) / repeats);
     std::fflush(stdout);
 }
 template<int N, int... Atoms>
@@ -143,7 +144,7 @@ int main(int argc, char** argv) {
         cudaDeviceProp prop; check(cudaGetDeviceProperties(&prop, 0));
         const int sms = prop.multiProcessorCount;
         std::printf("%s: FP8 MMA on %d SMs, random operands, ~%.1f s per shape\n", prop.name, sms, seconds);
-        std::puts("M x  N x  K    MHz  PFLOP/s");
+        std::puts("M x  N x  K    MHz  PFLOP/s  ns/MMA");
         Result* device; check(cudaMalloc(reinterpret_cast<void**>(&device), sizeof(Result) * sms));
         sweep<16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192>(device, sms, seconds);
         check(cudaFree(device));
