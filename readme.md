@@ -5,14 +5,20 @@ Linux x86_64 and CUDA required. Build and run (B300):
 ```bash
 ./bazel.sh build --config=b300 --cuda_archs=sm_103a \
   --repo_env=CUDA_PATH="$HOME/.local/micro-cuda/nvidia/cu13" \
-  //:exp2_bench //:tmem_bench //:mma_bench //:mma_nvfp4_bench
+  //:exp2_bench //:tmem_bench //:mma_bench //:mma_nvfp4_bench //:softmax_bench
 bazel-bin/exp2_bench
 bazel-bin/tmem_bench
 bazel-bin/mma_bench [seconds per shape, default 1]
 bazel-bin/mma_nvfp4_bench [seconds per shape, default 1]
+bazel-bin/softmax_bench [iterations per sample, default 262144] [SM count, default all]
 ```
 
 Set `CUDA_PATH` to your toolkit. For B200 use `--config=b200 --cuda_archs=sm_100a`.
+
+`softmax_bench` alternates two 128×128 FP32 TMEM tiles and writes packed FP8 E4M3 weights.
+The tile-max baseline uses the current tile's max. The FA4 path carries the max and
+FP32 sum across tiles and publishes the correction scale. Timings include the TMEM
+store. B300 uses fused TMEM load and max. B200 reduces in registers.
 
 ## B300 results
 

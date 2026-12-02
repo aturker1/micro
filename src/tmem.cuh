@@ -36,6 +36,16 @@ TRANSFER(8, REGISTERS_8)
 TRANSFER(16, REGISTERS_16)
 TRANSFER(32, REGISTERS_32)
 
+#if __CUDA_ARCH__ == 1030
+// B300 can also return the maximum of each lane's 32 FP32 values.
+__device__ __forceinline__ float tmem_load_max32(unsigned (&values)[32], unsigned address) {
+    float maximum;
+    asm volatile("tcgen05.ld.red.sync.aligned.32x32b.x32.f32.max {" REGISTERS_32 "}, %32, [%33];"
+                 : VALUES_32(OUTPUT), "=f"(maximum) : "r"(address) : "memory");
+    return maximum;
+}
+#endif
+
 #undef TRANSFER
 #undef INPUT
 #undef OUTPUT

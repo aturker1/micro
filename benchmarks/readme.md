@@ -34,6 +34,17 @@ Wait each x32       156.00            109.25
 Queue 4 x32         93.75             76.25
 ```
 
+## TMEM softmax
+
+B300 SXM6 AC, CUDA 13.2.86, 2026-12-02. Each run took the median of five samples with 262144 tiles per SM per sample, alternating two resident 128×128 tiles of deterministic pseudo-random logits. The 148-SM rows are medians of three runs. Packed FP8 output and online statistics passed CPU reference validation.
+
+| SMs | Mode | Clocks/tile | ns/tile | Gvalues/s |
+| ---: | --- | ---: | ---: | ---: |
+| 148 | Tile max + exp2 | 740.0 | 364.6 | 6650.08 |
+| 148 | FA4 online softmax | 810.0 | 399.1 | 6076.20 |
+| 1 | Tile max + exp2 | 740.0 | 364.6 | 44.94 |
+| 1 | FA4 online softmax | 810.0 | 399.1 | 41.05 |
+
 ## FP8 MMA
 
 ```
