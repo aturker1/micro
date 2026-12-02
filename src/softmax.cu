@@ -91,7 +91,6 @@ __device__ __forceinline__ float2 add_pair(float2 a, float2 b) {
     return result;
 }
 
-template<bool Online>
 __device__ __forceinline__ void softmax_tile(unsigned source, unsigned dest, RowStats& stats,
                                             volatile float* correction_scale) {
     unsigned scores[kChunks][kChunk];
@@ -115,14 +114,12 @@ __device__ __forceinline__ void softmax_tile(unsigned source, unsigned dest, Row
         chunk_max[chunk] = highest;
     }
 #endif
-    float row_max = fmaxf(fmaxf(chunk_max[0], chunk_max[1]), fmaxf(chunk_max[2], chunk_max[3]));
-    if constexpr (Online) row_max = fmaxf(row_max, stats.maximum);
+    const float tile_max = fmaxf(fmaxf(chunk_max[0], chunk_max[1]), fmaxf(chunk_max[2], chunk_max[3]));
+    const float row_max = fmaxf(tile_max, stats.maximum);
     const float safe_max = row_max == -INFINITY ? 0.f : row_max;
-    if constexpr (Online) {
-        stats.correction = exp2_approx(stats.maximum - safe_max);
-        stats.maximum = row_max;
-        *correction_scale = stats.correction;  // Scale the previous O accumulator by this factor.
-    }
+    stats.correction = exp2_approx(stats.maximum - safe_max);
+    stats.maximum = row_max;
+    *correction_scale = stats.correction;  // Scale the previous O accumulator by this factor.
 
     const float bias = kMaxOffset - safe_max;
     const float2 bias_pair = make_float2(bias, bias);
@@ -137,29 +134,25 @@ __device__ __forceinline__ void softmax_tile(unsigned source, unsigned dest, Row
         const float2 w0 = make_float2(exp2_approx(x.x), exp2_approx(x.y));
         const float2 w1 = make_float2(exp2_approx(y.x), exp2_approx(y.y));
         packed[col] = pack_e4m3(w0.x, w0.y, w1.x, w1.y);
-        if constexpr (Online) {
-            weights[col][0] = w0;
-            weights[col][1] = w1;
-        }
+        weights[col][0] = w0;
+        weights[col][1] = w1;
     }
     tmem_store(dest, packed);
     tmem_wait_store();
 
-    if constexpr (Online) {
-        // Publish P before updating the FP32 row sum, as in the FA4 softmax warp.
-        float2 sums[4] = {};
-        #pragma unroll
-        for (int col = 0; col < kPackedCols; ++col) {
-            const int pair = 2 * (col % 2);
-            sums[pair] = add_pair(sums[pair], weights[col][0]);
-            sums[pair + 1] = add_pair(sums[pair + 1], weights[col][1]);
-        }
-        const float2 sum = add_pair(add_pair(sums[0], sums[1]), add_pair(sums[2], sums[3]));
-        stats.sum = fmaf(stats.sum, stats.correction, sum.x + sum.y);
+    // Publish P before updating the FP32 row sum, as in the FA4 softmax warp.
+    float2 sums[4] = {};
+    #pragma unroll
+    for (int col = 0; col < kPackedCols; ++col) {
+        const int pair = 2 * (col % 2);
+        sums[pair] = add_pair(sums[pair], weights[col][0]);
+        sums[pair + 1] = add_pair(sums[pair + 1], weights[col][1]);
     }
+    const float2 sum = add_pair(add_pair(sums[0], sums[1]), add_pair(sums[2], sums[3]));
+    stats.sum = fmaf(stats.sum, stats.correction, sum.x + sum.y);
 }
 
-template<bool Online, bool Validate>
+template<bool Validate>
 __global__ void measure(Output* output, Timing* timings, int repeats) {
     __shared__ unsigned base;
     __shared__ float correction_scale[kRows];
@@ -194,7 +187,7 @@ __global__ void measure(Output* output, Timing* timings, int repeats) {
     for (int iteration = 0; iteration < repeats; ++iteration) {
         const int tile = iteration % kResidentTiles;
         const unsigned p = dest + tile * kPackedCols;
-        softmax_tile<Online>(source + tile * kCols, p, stats, scale_slot);
+        softmax_tile(source + tile * kCols, p, stats, scale_slot);
         if constexpr (Validate) {
             Output& result = output[iteration * total_rows + global_row];
             unsigned packed[kPackedCols];
@@ -202,13 +195,13 @@ __global__ void measure(Output* output, Timing* timings, int repeats) {
             tmem_wait_load();
             #pragma unroll
             for (int i = 0; i < kPackedCols; ++i) result.weights[i] = packed[i];
-            result.stats = {stats.maximum, stats.sum, Online ? *scale_slot : 0.f};
+            result.stats = {stats.maximum, stats.sum, *scale_slot};
         }
     }
     if constexpr (!Validate) {
         __syncthreads();
         if (row == 0) timings[blockIdx.x] = {timestamp(false) - start, timestamp(true) - start_ns};
-        if constexpr (Online) output[global_row].stats = stats;
+        output[global_row].stats = stats;
     }
 
     __syncthreads();
@@ -218,10 +211,9 @@ __global__ void measure(Output* output, Timing* timings, int repeats) {
     }
 }
 
-template<bool Online>
 void validate(Output* device_output, int sms) {
-    check(cudaFuncSetAttribute(measure<Online, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-    measure<Online, true><<<sms, kRows, kSmemBytes>>>(device_output, nullptr, kValidationTiles);
+    check(cudaFuncSetAttribute(measure<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+    measure<true><<<sms, kRows, kSmemBytes>>>(device_output, nullptr, kValidationTiles);
     check(cudaGetLastError());
     const int rows = sms * kRows;
     std::vector<Output> output(kValidationTiles * rows);
@@ -232,7 +224,6 @@ void validate(Output* device_output, int sms) {
             const auto& result = output[step * rows + row];
             const int tile = step % kResidentTiles;
             const double previous_max = running_max;
-            running_max = Online ? previous_max : -INFINITY;
             for (int i = 0; i < kCols; ++i) running_max = std::max(running_max, double(score(row, tile, i)));
             const double safe_max = running_max == -INFINITY ? 0. : running_max;
             const double bias = kMaxOffset - safe_max;
@@ -248,16 +239,14 @@ void validate(Output* device_output, int sms) {
                     throw std::runtime_error("FP8 weight mismatch at step " + std::to_string(step) +
                                              ", row " + std::to_string(row) + ", column " + std::to_string(i));
             }
-            if constexpr (Online) {
-                const double correction = std::exp2(previous_max - safe_max);
-                running_sum = running_sum * correction + tile_sum;
-                const auto& actual = result.stats;
-                if (actual.maximum != running_max ||
-                    !(std::abs(actual.sum - running_sum) <= 1e-5 * running_sum) ||
-                    !(std::abs(actual.correction - correction) <= 1e-5 * correction))
-                    throw std::runtime_error("Online softmax stats mismatch at step " + std::to_string(step) +
-                                             ", row " + std::to_string(row));
-            }
+            const double correction = std::exp2(previous_max - safe_max);
+            running_sum = running_sum * correction + tile_sum;
+            const auto& actual = result.stats;
+            if (actual.maximum != running_max ||
+                !(std::abs(actual.sum - running_sum) <= 1e-5 * running_sum) ||
+                !(std::abs(actual.correction - correction) <= 1e-5 * correction))
+                throw std::runtime_error("Online softmax stats mismatch at step " + std::to_string(step) +
+                                         ", row " + std::to_string(row));
         }
     }
 }
@@ -270,20 +259,19 @@ auto median(Container& values, unsigned long long Timing::*field) {
     return (*middle).*field;
 }
 
-template<bool Online>
 void report(Output* output, Timing* device, int sms, int repeats) {
-    check(cudaFuncSetAttribute(measure<Online, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+    check(cudaFuncSetAttribute(measure<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
     std::vector<Timing> timings(sms);
     std::array<Timing, 5> samples;
     for (int sample = -1; sample < int(samples.size()); ++sample) {
-        measure<Online, false><<<sms, kRows, kSmemBytes>>>(output, device, repeats);
+        measure<false><<<sms, kRows, kSmemBytes>>>(output, device, repeats);
         check(cudaGetLastError());
         check(cudaMemcpy(timings.data(), device, sms * sizeof(Timing), cudaMemcpyDeviceToHost));
         if (sample >= 0) samples[sample] = {median(timings, &Timing::clocks), median(timings, &Timing::ns)};
     }
     const double clocks_per_tile = double(median(samples, &Timing::clocks)) / repeats;
     const double ns_per_tile = double(median(samples, &Timing::ns)) / repeats;
-    std::printf("%-22s %12.1f %10.1f %12.2f\n", Online ? "FA4 online softmax" : "Tile max + exp2",
+    std::printf("%-22s %12.1f %10.1f %12.2f\n", "FA4 online softmax",
                 clocks_per_tile, ns_per_tile, double(sms) * kRows * kCols / ns_per_tile);
 }
 }  // namespace
@@ -298,15 +286,13 @@ int main(int argc, char** argv) try {
 
     auto output = allocate<Output>(kValidationTiles * sms * kRows);
     auto timings = allocate<Timing>(sms);
-    validate<false>(output.get(), sms);
-    validate<true>(output.get(), sms);
+    validate(output.get(), sms);
 
     std::printf("%s: %dx%d FP32 scores to packed FP8 E4M3 via TMEM, %d SM(s), %d iterations\n",
                 gpu.name, kRows, kCols, sms, repeats);
-    std::puts("Both modes passed CPU reference validation.");
+    std::puts("Passed CPU reference validation.");
     std::printf("%-22s %12s %10s %12s\n", "Mode", "Clocks/tile", "ns/tile", "Gvalues/s");
-    report<false>(output.get(), timings.get(), sms, repeats);
-    report<true>(output.get(), timings.get(), sms, repeats);
+    report(output.get(), timings.get(), sms, repeats);
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;

@@ -15,10 +15,9 @@ bazel-bin/softmax_bench [iterations per sample, default 262144] [SM count, defau
 
 Set `CUDA_PATH` to your toolkit. For B200 use `--config=b200 --cuda_archs=sm_100a`.
 
-`softmax_bench` alternates two 128×128 FP32 TMEM tiles and writes packed FP8 E4M3 weights.
-The tile-max baseline uses the current tile's max. The FA4 path carries the max and
-FP32 sum across tiles and publishes the correction scale. Timings include the TMEM
-store. B300 uses fused TMEM load and max. B200 reduces in registers.
+`softmax_bench` measures FA4-style online softmax on two alternating 128×128 FP32 TMEM tiles.
+It carries the max and FP32 sum across tiles, publishes the correction scale, and writes packed
+FP8 E4M3 weights to TMEM. B300 uses fused TMEM load and max. B200 reduces in registers.
 
 ## B300 results
 
